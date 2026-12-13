@@ -1,0 +1,85 @@
+name: Build Xbox (UWP appx)
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack the project (lsw_next.zip) or use the repo folder
+        shell: pwsh
+        run: |
+          $z = Get-ChildItem -Recurse -Filter lsw_next.zip -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\.git\\' } | Select-Object -First 1
+          if ($z) {
+            Write-Host "Found $($z.FullName)"
+            $dest = Join-Path $env:RUNNER_TEMP 'proj'; Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
+            Expand-Archive -Path $z.FullName -DestinationPath $dest -Force
+            $mk = Get-ChildItem -Recurse -Path $dest -Filter Makefile.3ds | Select-Object -First 1
+            $proj = $mk.Directory.FullName
+          } else {
+            $mk = Get-ChildItem -Recurse -Filter Makefile.3ds | Select-Object -First 1
+            if (-not $mk) { throw 'No project found: upload lsw_next.zip to the repo' }
+            $proj = $mk.Directory.FullName
+          }
+          if (-not (Test-Path "$proj\xbox\USW.vcxproj")) { throw "xbox\USW.vcxproj missing in $proj" }
+          "PROJECT_DIR=$proj" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Building $proj (build id $(Get-Content "$proj\BUILD_ID.txt"))"
+      - name: Pack the game assets
+        shell: pwsh
+        run: |
+          cd $env:PROJECT_DIR
+          python -m pip install --quiet pillow numpy
+          if (-not (Test-Path gfx)) { tar xf gfx_pngs.tar }
+          python tools/pack_assets.py
+          if (-not (Test-Path pc_assets\assets.pak)) { throw 'assets.pak was not created' }
+          (Get-Item pc_assets\assets.pak).Length
+      - name: Build SDL2 for UWP
+        shell: pwsh
+        run: |
+          $b = Join-Path $env:PROJECT_DIR 'build'; New-Item -ItemType Directory -Force $b | Out-Null
+          Invoke-WebRequest -Uri https://github.com/libsdl-org/SDL/releases/download/release-2.28.5/SDL2-2.28.5.zip -OutFile "$b\sdl.zip"
+          Expand-Archive "$b\sdl.zip" -DestinationPath $b -Force
+          Rename-Item "$b\SDL2-2.28.5" "$b\SDL2"
+          # headers also under SDL2\ so that #include <SDL2/SDL.h> works
+          New-Item -ItemType Directory -Force "$b\shim\SDL2" | Out-Null; Copy-Item "$b\SDL2\include\*" "$b\shim\SDL2" -Recurse
+          $sdkdir = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory | Where-Object { $_.Name -match '^10\.0\.\d+\.0$' } | Sort-Object Name -Descending | Select-Object -First 1).Name
+          "SDKVER=$sdkdir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Windows SDK $sdkdir"
+          $sln = Get-ChildItem "$b\SDL2\VisualC-WinRT" -Recurse -Filter *.sln | Where-Object { $_.Name -match 'UWP' } | Select-Object -First 1
+          $prj = Get-ChildItem "$b\SDL2\VisualC-WinRT" -Recurse -Filter *.vcxproj | Where-Object { $_.Name -match 'UWP' -and $_.Name -notmatch 'main|Test' } | Select-Object -First 1
+          Write-Host "SDL UWP solution: $($sln.FullName)  project: $($prj.FullName)"
+          $target = if ($prj) { $prj.FullName } else { $sln.FullName }
+          msbuild $target /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=$sdkdir /p:PlatformToolset=v143 /m /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw 'SDL2 UWP build failed' }
+          $lib = Get-ChildItem "$b\SDL2" -Recurse -Filter SDL2.lib | Where-Object { $_.FullName -match 'x64' -and $_.FullName -match 'Release' } | Select-Object -First 1
+          $dll = Get-ChildItem "$b\SDL2" -Recurse -Filter SDL2.dll | Where-Object { $_.FullName -match 'x64' -and $_.FullName -match 'Release' } | Select-Object -First 1
+          if (-not $lib -or -not $dll) { Get-ChildItem "$b\SDL2" -Recurse -Include *.lib,*.dll | Select-Object -First 40 FullName; throw 'SDL2.lib / SDL2.dll not found after the SDL build' }
+          New-Item -ItemType Directory -Force "$b\sdl_out" | Out-Null; Copy-Item $lib.FullName "$b\sdl_out\SDL2.lib"; Copy-Item $dll.FullName "$b\sdl_out\SDL2.dll"
+      - name: Make a test certificate
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=UltimateSmashWarsDev' -KeyUsage DigitalSignature -FriendlyName 'USW dev' -CertStoreLocation 'Cert:\CurrentUser\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+          $pw = ConvertTo-SecureString -String 'usw-dev' -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath "$env:PROJECT_DIR\build\usw.pfx" -Password $pw | Out-Null
+          Export-Certificate -Cert $cert -FilePath "$env:PROJECT_DIR\build\usw.cer" | Out-Null
+      - name: Build and package the appx
+        shell: pwsh
+        run: |
+          cd $env:PROJECT_DIR
+          msbuild xbox\USW.vcxproj /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=$env:SDKVER `
+            /p:AppxBundle=Never /p:UapAppxPackageBuildMode=SideloadOnly /p:AppxPackageSigningEnabled=true `
+            /p:PackageCertificateKeyFile="$env:PROJECT_DIR\build\usw.pfx" /p:PackageCertificatePassword=usw-dev `
+            /p:AppxPackageDir="$env:PROJECT_DIR\build\appx\" /p:GenerateAppxPackageOnBuild=true /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw 'msbuild failed - open the log above for the first error' }
+          Get-ChildItem build\appx -Recurse | Select-Object FullName, Length
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item "$env:PROJECT_DIR\build\appx\*" out -Recurse
+          Copy-Item "$env:PROJECT_DIR\build\usw.cer" out
+          Copy-Item "$env:PROJECT_DIR\xbox\README_XBOX.txt" out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usw-xbox-appx
+          path: out/
